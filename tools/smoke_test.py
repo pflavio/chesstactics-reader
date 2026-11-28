@@ -3,6 +3,7 @@ import re
 import struct
 import subprocess
 import sys
+from pathlib import Path
 import time
 import xml.etree.ElementTree as ET
 
@@ -58,7 +59,17 @@ def screen_content():
     return b''.join(pixels[(y*width+width//8)*4:(y*width+width*7//8)*4:8]
                     for y in range(height//4,height*2//3,4))
 
+def still_screen():
+    previous=screen_content()
+    for _ in range(24):
+        time.sleep(.2)
+        current=screen_content()
+        if current==previous: return current
+        previous=current
+    raise AssertionError('Reading area did not settle.')
+
 def main():
+    shell('setprop','log.tag.ReaderPosition','DEBUG')
     shell('svc','wifi','disable'); shell('svc','data','disable')
     adb('install','-r',sys.argv[1])
     shell('wm','size','720x1280'); shell('wm','density','280')
@@ -93,7 +104,8 @@ def main():
     top=screen_content()
     shell('input','swipe','360','920','360','500','400')
     time.sleep(.8)
-    scrolled=screen_content()
+    scrolled=still_screen()
+    Path('before-relaunch.png').write_bytes(adb('exec-out','screencap','-p'))
     assert scrolled!=top,'The test did not scroll the lesson.'
     shell('input','keyevent','KEYCODE_HOME')
     shell('am','force-stop',PACKAGE)
@@ -104,7 +116,11 @@ def main():
         difference=sum(a!=b for a,b in zip(scrolled,restored))/len(scrolled)
         if difference<.01: break
         time.sleep(.35)
-    else: raise AssertionError(f'Scroll position did not restore ({difference:.1%} samples differ).')
+    else:
+        Path('after-relaunch.png').write_bytes(adb('exec-out','screencap','-p'))
+        print(shell('logcat','-d','-s','ReaderPosition:D'),flush=True)
+        print('Matches original top:',restored==top,flush=True)
+        raise AssertionError(f'Scroll position did not restore ({difference:.1%} samples differ).')
     tap('More'); tap('Bookmarks'); tap('2.1.2.1',False)
     wait_text('1 / 3',True)
     tap('More'); tap('About and attribution'); wait_text('Ward Farnsworth')

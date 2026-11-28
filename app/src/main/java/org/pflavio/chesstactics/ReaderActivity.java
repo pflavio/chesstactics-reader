@@ -26,6 +26,16 @@ public class ReaderActivity extends Activity {
     private WebView web;
     private Site.Page current;
     private boolean ready,focus;
+    private final Handler positionHandler=new Handler(Looper.getMainLooper());
+    private final Runnable recordPosition=this::save;
+    private static final String POSITION_LOG="ReaderPosition";
+    private static void positionLog(String message) {
+        if(android.util.Log.isLoggable(POSITION_LOG,android.util.Log.DEBUG)) android.util.Log.d(POSITION_LOG,message);
+    }
+    private final class ReadingView extends WebView {
+        ReadingView() { super(ReaderActivity.this); }
+        int scrollLimit() { return Math.max(0,computeVerticalScrollRange()-computeVerticalScrollExtent()); }
+    }
     private int request;
     private final Deque<String> history=new ArrayDeque<>();
     private Dialog panel;
@@ -115,12 +125,16 @@ public class ReaderActivity extends Activity {
         center.removeAllViews(); center.addView(page);
     }
     private void save() {
-        if(ready && current!=null && web!=null)
-            pref.edit().putInt("y:"+current.url,web.getScrollY()).apply();
+        positionHandler.removeCallbacks(recordPosition);
+        if(ready && current!=null && web!=null) {
+            int offset=web.getScrollY();
+            pref.edit().putInt("y:"+current.url,offset).commit();
+            positionLog("Saved scroll offset "+offset);
+        }
     }
     @Override protected void onPause() { save(); super.onPause(); }
     @Override protected void onDestroy() {
-        save(); request++; io.shutdownNow(); discardWeb(); super.onDestroy();
+        positionHandler.removeCallbacks(recordPosition); request++; io.shutdownNow(); discardWeb(); super.onDestroy();
     }
     private void discardWeb() {
         if(web!=null) { center.removeView(web); web.destroy(); web=null; }
@@ -154,12 +168,19 @@ public class ReaderActivity extends Activity {
     private String message(Exception e) { return e.getMessage()==null?"Please try again.":e.getMessage(); }
     private void showPage(Site.Page p) {
         current=p; pref.edit().putString("last",p.url).apply(); center.removeAllViews();
-        WebView view=new WebView(this); web=view; view.setBackgroundColor(Color.BLACK);
+        ReadingView view=new ReadingView(); web=view; view.setBackgroundColor(Color.BLACK);
         view.getSettings().setAllowFileAccess(false); view.getSettings().setAllowContentAccess(false);
         view.getSettings().setJavaScriptEnabled(false); view.getSettings().setBlockNetworkLoads(true);
         view.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
         if(Build.VERSION.SDK_INT>=33) view.getSettings().setAlgorithmicDarkeningAllowed(false);
         view.getSettings().setTextZoom(pref.getInt("size",100));
+        final int savedOffset=pref.getInt("y:"+p.url,0);
+        view.setOnScrollChangeListener((v,x,y,oldX,oldY)->{
+            if(ready && v==web) {
+                positionHandler.removeCallbacks(recordPosition);
+                positionHandler.postDelayed(recordPosition,160);
+            }
+        });
         view.setWebViewClient(new WebViewClient(){
             @Override public boolean shouldOverrideUrlLoading(WebView w,WebResourceRequest r) {
                 String target=r.getUrl().toString(),url=Site.lesson(target);
@@ -176,7 +197,7 @@ public class ReaderActivity extends Activity {
                 w.postVisualStateCallback(1,new WebView.VisualStateCallback(){
                     @Override public void onComplete(long id) {
                         if(w!=web || ready) return;
-                        w.scrollTo(0,pref.getInt("y:"+p.url,0)); ready=true;
+                        restorePosition(view,savedOffset);
                     }
                 });
             }
@@ -190,6 +211,27 @@ public class ReaderActivity extends Activity {
         String css="*{box-sizing:border-box}html,body{background:#000;color:"+shade+";color-scheme:dark}body{max-width:44em;margin:auto;padding:16px 20px 30px;font:20px/1.54 serif;overflow-wrap:anywhere}header,footer,small{font:14px/1.45 sans-serif;color:#aaa}h1{font-size:1.55em;line-height:1.18;margin:.5em 0 .8em}p{margin:.9em 0}img{display:block;max-width:100%;width:min(100%,410px);height:auto;margin:1em auto .4em;background:white;filter:brightness("+pref.getInt("board",100)+"%)}a{color:#d8b583}footer{margin-top:2em}";
         String html="<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\"><style>"+css+"</style></head><body><header>"+TextUtils.htmlEncode(p.trail)+"<br>Position "+Site.id(p.url)+"</header><h1>"+TextUtils.htmlEncode(p.title)+"</h1>"+p.html+"<footer>Ward Farnsworth · Predator at the Chessboard<br><a href='"+TextUtils.htmlEncode(p.url)+"'>ChessTactics.org</a> · <a href='https://creativecommons.org/licenses/by-nc-nd/2.5/'>CC BY-NC-ND 2.5</a></footer></body></html>";
         view.loadDataWithBaseURL("https://reader.invalid/",html,"text/html","UTF-8",null);
+    }
+    private void restorePosition(ReadingView view,int saved) {
+        if(saved==0) { ready=true; return; }
+        // WebView may report a finished page before the native scrolling range exists.
+        // Wait for a stable layout and confirm the offset after a rendered frame.
+        view.post(new Runnable() {
+            final long deadline=SystemClock.uptimeMillis()+2500;
+            int previousLimit=-1, stableFrames;
+            public void run() {
+                if(view!=web || ready) return;
+                int limit=view.scrollLimit(), target=Math.min(saved,limit);
+                if(limit>0 && limit==previousLimit && view.getScrollY()==target) stableFrames++;
+                else stableFrames=0;
+                previousLimit=limit;
+                if(limit>0 && view.getScrollY()!=target) view.scrollTo(0,target);
+                if((stableFrames>=3 && limit>=saved) || SystemClock.uptimeMillis()>=deadline) {
+                    ready=true;
+                    positionLog("Restored requested "+saved+" actual "+view.getScrollY()+" range "+limit);
+                } else view.postDelayed(this,45);
+            }
+        });
     }
     private void external(String url) {
         try { startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)); } catch(ActivityNotFoundException ex) { toast("No browser is available."); }
